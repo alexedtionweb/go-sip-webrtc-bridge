@@ -52,21 +52,21 @@ func NewSIPToWebRTC(cfg SIPToWebRTCConfig) (*SIPToWebRTC, error) {
 	return b, nil
 }
 
-func (b *SIPToWebRTC) handleInvite(ctx context.Context, req ports.InviteRequest) ([]byte, error) {
+func (b *SIPToWebRTC) handleInvite(ctx context.Context, req ports.InviteRequest) ([]byte, string, error) {
 	// Create WebRTC peer connection with local audio track for receiving RTP from SIP.
 	ws, err := webrtc.NewSession(b.cfg.WebRTCConfig)
 	if err != nil {
-		return nil, fmt.Errorf("webrtc session: %w", err)
+		return nil, "", fmt.Errorf("webrtc session: %w", err)
 	}
 	writer, err := ws.AddAudioTrack(ctx, "audio/PCMU")
 	if err != nil {
 		_ = ws.Close()
-		return nil, fmt.Errorf("add audio track: %w", err)
+		return nil, "", fmt.Errorf("add audio track: %w", err)
 	}
 	rtpListener, err := NewRTPListener("0.0.0.0:0")
 	if err != nil {
 		_ = ws.Close()
-		return nil, fmt.Errorf("rtp listener: %w", err)
+		return nil, "", fmt.Errorf("rtp listener: %w", err)
 	}
 	answer, err := sdp.GenerateRTPAnswer(req.Body, sdp.RTPAnswerParams{
 		UnicastAddress: b.cfg.UnicastAddress,
@@ -75,7 +75,7 @@ func (b *SIPToWebRTC) handleInvite(ctx context.Context, req ports.InviteRequest)
 	if err != nil {
 		_ = rtpListener.Close()
 		_ = ws.Close()
-		return nil, fmt.Errorf("generate sdp answer: %w", err)
+		return nil, "", fmt.Errorf("generate sdp answer: %w", err)
 	}
 	callCtx, cancel := context.WithCancel(context.Background())
 	b.mu.Lock()
@@ -93,7 +93,7 @@ func (b *SIPToWebRTC) handleInvite(ctx context.Context, req ports.InviteRequest)
 		delete(b.rtpListeners, req.From)
 		b.mu.Unlock()
 	}()
-	return answer, nil
+	return answer, "", nil
 }
 
 // Run starts the SIP server. Blocks until context is cancelled.

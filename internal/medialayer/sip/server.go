@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 
 	"alexander/sip-stack/internal/medialayer/ports"
@@ -31,7 +32,7 @@ type Server struct {
 	srv   *sipgo.Server
 	cfg   ServerConfig
 	mu    sync.Mutex
-	invFn func(context.Context, ports.InviteRequest) ([]byte, error)
+	invFn func(context.Context, ports.InviteRequest) ([]byte, string, error)
 	regFn func(context.Context, ports.RegisterRequest) error
 	byeFn func(context.Context, ports.ByeRequest)
 }
@@ -55,7 +56,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 }
 
 // OnInvite sets the handler for INVITE. The handler returns the SDP answer body for 200 OK.
-func (s *Server) OnInvite(handler func(ctx context.Context, req ports.InviteRequest) (answer []byte, err error)) {
+func (s *Server) OnInvite(handler func(ctx context.Context, req ports.InviteRequest) (answer []byte, tag string, err error)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.invFn = handler
@@ -118,7 +119,7 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 			_ = tx.Respond(sip.NewResponseFromRequest(req, 180, "Ringing", nil))
 		},
 	}
-	answer, err := invFn(ctx, invReq)
+	answer, tag, err := invFn(ctx, invReq)
 	if err != nil {
 		var se *SIPStatusError
 		if errors.As(err, &se) && se.Code > 0 {
@@ -134,6 +135,18 @@ func (s *Server) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 	}
 	res := sip.NewResponseFromRequest(req, 200, "OK", answer)
 	res.AppendHeader(&ContentTypeSDP)
+	if tag != "" {
+		// Add tag to (existing) To header
+		// sipgo ToHeader value contains the whole string including tag param if present.
+		// Since Request didn't have tag (usually), we append it.
+		if toH := res.GetHeader("To"); toH != nil {
+			val := toH.Value()
+			if !strings.Contains(val, ";tag=") {
+				res.RemoveHeader("To")
+				res.AppendHeader(sip.NewHeader("To", val+";tag="+tag))
+			}
+		}
+	}
 	if s.cfg.ContactHost != "" {
 		port := s.cfg.ContactPort
 		if port == 0 {
@@ -218,6 +231,52 @@ func (s *Server) handleRegister(req *sip.Request, tx sip.ServerTransaction) {
 // ListenAndServe starts the SIP server on the given network and address.
 func (s *Server) ListenAndServe(ctx context.Context, network, address string) error {
 	return s.srv.ListenAndServe(ctx, network, address)
+}
+
+// SendBye sends a BYE request to terminate a dialog.
+func (s *Server) SendBye(ctx context.Context, callID, dest, from, to string) error {
+	client, err := sipgo.NewClient(s.ua)
+	if err != nil {
+		return fmt.Errorf("create sipgo client: %w", err)
+	}
+
+	dest = cleanURI(dest)
+	var destURI sip.Uri
+	if err := sip.ParseUri(dest, &destURI); err != nil {
+		// Fallback: try parsing as raw
+		if !strings.HasPrefix(dest, "sip:") {
+			dest = "sip:" + dest
+		}
+		if err := sip.ParseUri(dest, &destURI); err != nil {
+			return fmt.Errorf("parse dest uri %q: %w", dest, err)
+		}
+	}
+
+	req := sip.NewRequest(sip.BYE, destURI)
+	req.AppendHeader(sip.NewHeader("Call-ID", callID))
+	req.AppendHeader(sip.NewHeader("From", from))
+	req.AppendHeader(sip.NewHeader("To", to))
+	req.AppendHeader(sip.NewHeader("CSeq", "200 BYE"))
+	req.AppendHeader(sip.NewHeader("Max-Forwards", "70"))
+
+	tx, err := client.TransactionRequest(ctx, req)
+	if err != nil {
+		return fmt.Errorf("bye transaction: %w", err)
+	}
+	defer tx.Terminate()
+
+	return nil
+}
+
+func cleanURI(uri string) string {
+	uri = strings.TrimSpace(uri)
+	if idx := strings.Index(uri, "<"); idx >= 0 {
+		uri = uri[idx+1:]
+	}
+	if idx := strings.Index(uri, ">"); idx >= 0 {
+		uri = uri[:idx]
+	}
+	return uri
 }
 
 // Ensure Server implements ports.SIPServer.

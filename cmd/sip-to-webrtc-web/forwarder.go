@@ -165,7 +165,7 @@ func (f *opusPassthroughForwarder) WriteRTP(ctx context.Context, data []byte) (i
 	f.mu.Unlock()
 
 	if shouldLog {
-		logBridge("codec", "Opus PASSTHROUGH Browser->SIP: PT=%d size=%d TS=%d (no transcoding)", payloadType, len(payload), timestamp)
+		// logBridge("codec", "Opus PASSTHROUGH Browser->SIP: PT=%d size=%d TS=%d (no transcoding)", payloadType, len(payload), timestamp)
 	}
 
 	// Handle DTMF (PT 101) - forward as-is
@@ -227,7 +227,7 @@ func (f *opusPassthroughForwarder) WriteRTP(ctx context.Context, data []byte) (i
 	copy(opusBuf[12:], payload)
 
 	if shouldLog {
-		logBridge("codec", "Opus PASSTHROUGH: sending to SIP SSRC=%d SEQ=%d TS=%d size=%d", f.ssrc, currentSeq, timestamp, len(payload))
+		// logBridge("codec", "Opus PASSTHROUGH: sending to SIP SSRC=%d SEQ=%d TS=%d size=%d", f.ssrc, currentSeq, timestamp, len(payload))
 	}
 	return f.conn.WriteToUDP(opusBuf, f.remoteAddr)
 }
@@ -269,7 +269,7 @@ func (f *sipOpusPassthroughForwarder) WriteRTP(ctx context.Context, data []byte)
 	f.mu.Unlock()
 
 	if shouldLog {
-		logBridge("codec", "Opus PASSTHROUGH SIP->Browser: PT=%d size=%d TS=%d (no transcoding)", payloadType, len(payload), timestamp)
+		// logBridge("codec", "Opus PASSTHROUGH SIP->Browser: PT=%d size=%d TS=%d (no transcoding)", payloadType, len(payload), timestamp)
 	}
 
 	// Handle DTMF

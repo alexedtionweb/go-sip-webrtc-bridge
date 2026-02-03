@@ -11,15 +11,10 @@ import (
 	"os/signal"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"alexander/sip-stack/internal/medialayer/bridge"
-	"alexander/sip-stack/internal/medialayer/domain"
 	sipserver "alexander/sip-stack/internal/medialayer/sip"
-	medialayerwebrtc "alexander/sip-stack/internal/medialayer/webrtc"
-
-	"github.com/pion/webrtc/v4"
 )
 
 func main() {
@@ -44,97 +39,10 @@ func main() {
 		logBridge("config", "unicast=%s (from flag)", addr)
 	}
 
-	// One shared WebRTC session with one local audio track (SIP RTP -> this track -> browser).
-	webrtcCfg := medialayerwebrtc.Config{ICEServers: []string{*stun}}
-	if addr == "127.0.0.1" {
-		webrtcCfg.NAT1To1IP = "127.0.0.1"
-		logBridge("webrtc", "creating peer connection (STUN=%s, ICE 127.0.0.1 UDP+TCP)", *stun)
-	} else {
-		logBridge("webrtc", "creating peer connection (STUN=%s)", *stun)
-	}
-	ws, err := medialayerwebrtc.NewSession(webrtcCfg)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "webrtc NewSession: %v\n", err)
-		os.Exit(1)
-	}
-	defer ws.Close()
-	pc := ws.PeerConnection()
-	pc.OnICEConnectionStateChange(func(s webrtc.ICEConnectionState) {
-		logBridge("webrtc", "ICE state=%s", s.String())
-	})
-	pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
-		logBridge("webrtc", "connection state=%s", s.String())
-	})
+	// Session factory handles WebRTC/RTP creation per call now.
+	// Logic moved to session_factory.go and sip_server_handlers.go.
 
-	// Create initial audio track with Opus (more efficient for outbound calls)
-	// For inbound calls from softphone, transcoding will be used
-	trackWriter, err := ws.AddAudioTrack(ctx, "audio/opus")
-	if err != nil {
-		logBridge("fatal", "AddAudioTrack: %v", err)
-	}
-	logBridge("webrtc", "added local audio track (Opus) for SIP RTP")
-	rtpLogWriter := &logRTPWriter{Writer: trackWriter, N: 5}
-
-	rtpListener, err := bridge.NewRTPListener("0.0.0.0:0")
-	if err != nil {
-		logBridge("fatal", "NewRTPListener: %v", err)
-	}
-	defer rtpListener.Close()
-	logBridge("rtp", "listening for softphone RTP on port %d", rtpListener.Port())
-
-	// Store softphone RTP address so we can send browser mic there (bidirectional).
-	// NOTE: remoteRTPAddr is global in globals.go
-	sendConn, err := net.ListenUDP("udp", nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "UDP send socket: %v\n", err)
-		os.Exit(1)
-	}
-	defer sendConn.Close()
-
-	var browserRTPCount atomic.Uint64
-	ws.OnTrack(func(ctx context.Context, kind domain.MediaKind, reader domain.RTPReader) {
-		logBridge("rtp", "browser sent %s track, forwarding to softphone or SIP", kind)
-		for {
-			pkt, err := reader.ReadRTP(ctx)
-			if err != nil {
-				logBridge("rtp", "browser track read stopped: %v", err)
-				return
-			}
-			if len(pkt) == 0 {
-				continue
-			}
-			outboundMu.Lock()
-			obWriter := outboundTrackWriter
-			outboundMu.Unlock()
-			if obWriter != nil {
-				if _, err := obWriter.WriteRTP(ctx, pkt); err != nil {
-					logBridge("rtp", "send to SIP failed: %v", err)
-				}
-				n := browserRTPCount.Add(1)
-				if n == 1 || n%500 == 0 {
-					logBridge("rtp", "sent %d RTP packets to SIP (browser mic)", n)
-				}
-				continue
-			}
-			dst := remoteRTPAddr.Load()
-			if dst != nil {
-				if _, err := sendConn.WriteToUDP(pkt, dst); err != nil {
-					logBridge("rtp", "send to softphone failed: %v", err)
-				}
-				n := browserRTPCount.Add(1)
-
-				if n == 1 || n%500 == 0 {
-					logBridge("rtp", "sent %d RTP packets to softphone (browser mic)", n)
-				}
-			}
-		}
-	})
-
-	rtpCtx, rtpCancel := context.WithCancel(context.Background())
-	defer rtpCancel()
-	go func() {
-		_ = rtpListener.Serve(rtpCtx, rtpLogWriter)
-	}()
+	// Removed global singletons: ws, rtpListener, sendConn, trackWriter.
 
 	sipPort := parsePortFromListen(*sipListen, 5061)
 
@@ -160,10 +68,16 @@ func main() {
 	}
 
 	// SIP Callback Handlers
+	sCfg := SessionConfig{
+		StunServers:    []string{*stun},
+		UnicastAddress: addr,
+		LocalhostMode:  *localhost,
+	}
+
 	sipCallbacks := &SIPCallbacks{
-		rtpListener:  rtpListener,
-		sipRegistrar: sipRegistrar,
-		addr:         addr,
+		sipRegistrar:  sipRegistrar,
+		sessionConfig: sCfg,
+		sipServer:     srv, // Pass server to allow sending BYE for inbound calls
 	}
 
 	srv.OnInvite(sipCallbacks.HandleInvite)
@@ -188,12 +102,11 @@ func main() {
 
 	// API Handlers
 	apiHandlers := &APIHandlers{
-		ws:           ws,
-		tmpl:         tmpl,
-		sipRegistrar: sipRegistrar,
-		sipPort:      sipPort,
-		addr:         addr,
-		trackWriter:  trackWriter,
+		tmpl:          tmpl,
+		sipRegistrar:  sipRegistrar,
+		sipPort:       sipPort,
+		addr:          addr,
+		sessionConfig: sCfg,
 	}
 
 	// When -localhost, bind HTTP to 127.0.0.1 only
@@ -242,7 +155,7 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	logBridge("startup", "SIP listen=%s unicast=%s RTP_port=%d", *sipListen, addr, rtpListener.Port())
+	logBridge("startup", "SIP listen=%s unicast=%s RTP=dynamic", *sipListen, addr)
 	logBridge("startup", "Web UI http://127.0.0.1:%d (or https:// if -cert/-key set)", localhostPort)
 	logBridge("startup", "Dial in softphone: sip:%s:%d", addr, sipPort)
 	if addr == "127.0.0.1" {

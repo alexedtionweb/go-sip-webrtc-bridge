@@ -3,8 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"sync"
 
+	"alexander/sip-stack/internal/medialayer/bridge"
+	"alexander/sip-stack/internal/medialayer/domain"
 	"alexander/sip-stack/internal/medialayer/ports"
 	medialayerwebrtc "alexander/sip-stack/internal/medialayer/webrtc"
 
@@ -35,9 +38,10 @@ type ICECandidate struct {
 }
 
 type IncomingCallMessage struct {
-	ID   string `json:"id"`
-	From string `json:"from"`
-	To   string `json:"to"`
+	ID     string `json:"id"`
+	CallID string `json:"callId"`
+	From   string `json:"from"`
+	To     string `json:"to"`
 }
 
 type CallDecisionMessage struct {
@@ -68,6 +72,13 @@ type callState struct {
 	SIPClientCancel context.CancelFunc
 	DTMFChan        chan DTMFEvent // Channel for DTMF events
 	MediaPath       MediaPath      // Codec path: passthrough vs transcoding
+
+	// Media resources
+	RTPListener       *bridge.RTPListener
+	RemoteRTPAddr     *net.UDPAddr
+	TrackWriter       domain.RTPWriter
+	OutboundUDP       *net.UDPConn
+	outboundRTPWriter domain.RTPWriter // For outbound calls (Browser -> SIP)
 
 	// SIP Dialog info for BYE
 	RemoteURI string // The recipient URI for BYE (usually from Contact header)

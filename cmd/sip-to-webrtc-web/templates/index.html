@@ -281,15 +281,17 @@ MIT */}}
       const acceptBtn = document.getElementById("acceptBtn");
       const rejectBtn = document.getElementById("rejectBtn");
       let pendingCallId = null;
+      let pendingSIPCallId = null;
+      let currentOutboundCallId = null; // Track outbound call ID
 
       function showIncoming(call) {
         pendingCallId = call.id;
+        pendingSIPCallId = call.callId; // Save SIP Call ID for media
         incomingFrom.textContent = call.from || "Unknown";
         incomingCallBox.style.display = "block";
       }
 
       function hideIncoming() {
-        pendingCallId = null;
         incomingCallBox.style.display = "none";
       }
 
@@ -298,10 +300,11 @@ MIT */}}
         ws.send(
           JSON.stringify({
             type: "accept",
-            data: { id: pendingCallId, action: "accept" },
-          })
+            data: { id: pendingCallId },
+          }),
         );
         hideIncoming();
+        log("Call accepted, click Connect to start audio");
       });
 
       rejectBtn.addEventListener("click", () => {
@@ -309,10 +312,13 @@ MIT */}}
         ws.send(
           JSON.stringify({
             type: "reject",
-            data: { id: pendingCallId, action: "reject" },
-          })
+            data: { id: pendingCallId },
+          }),
         );
         hideIncoming();
+        pendingCallId = null;
+        pendingSIPCallId = null;
+        log("Call rejected");
       });
 
       ws.onmessage = (ev) => {
@@ -325,13 +331,21 @@ MIT */}}
           log(`DTMF from SIP: tone=${dtmf.tone} event=${dtmf.event} duration=${dtmf.duration}`);
           // Optionally, display on UI
           document.getElementById("status").textContent = `DTMF: ${dtmf.tone}`;
-        } else if (msg.type === "hangup") {
+        } else if (msg.type === "hangup" || msg.type === "call-ended") {
           log("Call ended by remote");
           if (callBtn) callBtn.disabled = false;
           if (hangupBtn) hangupBtn.disabled = true;
           document.getElementById("destination").disabled = false;
           document.getElementById("status").textContent = "Call ended.";
-          document.getElementById("status").className = "status connected";
+          document.getElementById("status").className = "status";
+
+          // Reset call state
+          if (pendingCallId || pendingSIPCallId) {
+             hideIncoming();
+             pendingCallId = null;
+             pendingSIPCallId = null;
+          }
+          currentOutboundCallId = null;
           // We don't close PC as it is shared
         }
       };
@@ -494,18 +508,18 @@ MIT */}}
           });
       });
 
-      document.getElementById("connectBtn").addEventListener("click", () => {
+      function connectToBridge(callId) {
         const btn = document.getElementById("connectBtn");
-        btn.disabled = true;
+        if (btn) btn.disabled = true;
         const offerB64 = btoa(JSON.stringify(pc.localDescription));
         const apiUrl =
           (window.location.protocol === "https:" ? "https://" : "http://") +
           "{{ .HTTPHost }}/api/offer";
-        log("POST " + apiUrl);
+        log("POST " + apiUrl + " (callId=" + callId + ")");
         fetch(apiUrl, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sdp: offerB64 }),
+          body: JSON.stringify({ sdp: offerB64, callId: callId }),
         })
           .then((r) => {
             if (!r.ok)
@@ -520,6 +534,14 @@ MIT */}}
           })
           .then(() => {
             log("Remote description set");
+            // If this was an incoming call or outbound call, enable hangup
+            if (pendingSIPCallId) {
+                // Incoming call connected
+                currentOutboundCallId = pendingSIPCallId;
+                pendingSIPCallId = null;
+                setOutboundConnected("Incoming Call");
+                hideIncoming(); // Ensure incoming box is gone
+            }
             if (outboundEnabled) {
               setCallUIEnabled(true);
             }
@@ -529,8 +551,18 @@ MIT */}}
             document.getElementById("status").textContent =
               "Error: " + err.message;
             document.getElementById("status").className = "status error";
-            btn.disabled = false;
+            if (btn) btn.disabled = false;
           });
+      }
+
+      document.getElementById("connectBtn").addEventListener("click", () => {
+        if (pendingSIPCallId) {
+          connectToBridge(pendingSIPCallId);
+        } else if (currentOutboundCallId) {
+           connectToBridge(currentOutboundCallId);
+        } else {
+          log("Wait for incoming call or place outbound call to connect.");
+        }
       });
 
       function setOutboundIdle() {
@@ -594,9 +626,14 @@ MIT */}}
                 });
               return r.json();
             })
-            .then(() => {
+            .then((data) => {
+              if (data.callId) {
+                 currentOutboundCallId = data.callId;
+                 log("Connecting WebRTC for call " + currentOutboundCallId + "...");
+                 connectToBridge(currentOutboundCallId);
+              }
               setOutboundConnected(dest);
-              log("Outbound call connected");
+              log("Outbound call connected (" + currentOutboundCallId + ")");
             })
             .catch((err) => {
               setOutboundError("Error: " + err.message);
@@ -610,8 +647,12 @@ MIT */}}
             outboundStatus.textContent = "Hanging up…";
             outboundStatus.className = "status";
           }
-          log("POST /api/hangup");
-          fetch(apiBase + "/api/hangup", { method: "POST" })
+          log("POST /api/hangup " + (currentOutboundCallId || ""));
+          fetch(apiBase + "/api/hangup", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ callId: currentOutboundCallId }),
+          })
             .then((r) => {
               if (!r.ok)
                 return r.text().then((t) => {
@@ -620,6 +661,7 @@ MIT */}}
               return r.json();
             })
             .then(() => {
+              currentOutboundCallId = null;
               setOutboundIdle();
               log("Outbound call ended");
             })

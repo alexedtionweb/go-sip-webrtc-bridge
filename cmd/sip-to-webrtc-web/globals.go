@@ -6,7 +6,6 @@ import (
 	"flag"
 	"net"
 	"sync"
-	"sync/atomic"
 
 	"alexander/sip-stack/internal/medialayer/domain"
 	"alexander/sip-stack/internal/medialayer/metrics"
@@ -67,5 +66,5 @@ var (
 
 	// Remote RTP address (softphone) for inbound calls
 	// atomic for lock-free access in hot loop
-	remoteRTPAddr atomic.Pointer[net.UDPAddr]
+	// remoteRTPAddr atomic.Pointer[net.UDPAddr] -- MOVED to Session State
 )

@@ -13,10 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"alexander/sip-stack/internal/medialayer/bridge"
 	"alexander/sip-stack/internal/medialayer/codec"
 	"alexander/sip-stack/internal/medialayer/domain"
-	medialayerwebrtc "alexander/sip-stack/internal/medialayer/webrtc"
 
 	"github.com/gorilla/websocket"
 	"github.com/pion/rtp"
@@ -25,13 +23,11 @@ import (
 )
 
 type APIHandlers struct {
-	ws           *medialayerwebrtc.Session
-	tmpl         *template.Template
-	sipRegistrar *sipRegistrar
-	sipPort      int
-	addr         string
-	// trackWriter is the Opus track created in main for shared session
-	trackWriter domain.RTPWriter
+	tmpl          *template.Template
+	sipRegistrar  *sipRegistrar
+	sipPort       int
+	addr          string
+	sessionConfig SessionConfig
 }
 
 func (h *APIHandlers) apiOffer(w http.ResponseWriter, r *http.Request) {
@@ -48,13 +44,23 @@ func (h *APIHandlers) apiOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		SDP string `json:"sdp"`
+		SDP    string `json:"sdp"`
+		CallID string `json:"callId"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil || req.SDP == "" {
 		logBridge("http", "api/offer invalid json or missing sdp")
 		http.Error(w, "invalid json or missing sdp", http.StatusBadRequest)
 		return
 	}
+
+	state, exists := callManager.GetState(req.CallID)
+	if !exists || state == nil {
+		logBridge("http", "api/offer rejected: no session for callId %s", req.CallID)
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+	wsSession := state.WebRTCSession
+
 	offerBytes, err := base64.StdEncoding.DecodeString(req.SDP)
 	if err != nil {
 		logBridge("http", "api/offer invalid base64: %v", err)
@@ -70,25 +76,25 @@ func (h *APIHandlers) apiOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid sdp json", http.StatusBadRequest)
 		return
 	}
-	logBridge("http", "api/offer setting remote description and creating answer")
+	logBridge("http", "api/offer setting remote description and creating answer for callId=%s", req.CallID)
 
 	// Check if WebRTC peer connection is still open; if closed, reject (browser should reconnect)
-	if h.ws.PeerConnection().ConnectionState() == webrtc.PeerConnectionStateClosed {
+	if wsSession.PeerConnection().ConnectionState() == webrtc.PeerConnectionStateClosed {
 		logBridge("http", "api/offer rejected: peer connection closed")
 		http.Error(w, "peer connection closed, please reload page", http.StatusServiceUnavailable)
 		return
 	}
 
 	offer := &domain.SessionDescription{Type: offerJSON.Type, SDP: []byte(offerJSON.SDP)}
-	answer, err := h.ws.CreateAnswer(r.Context(), offer)
+	answer, err := wsSession.CreateAnswer(r.Context(), offer)
 	if err != nil {
 		logBridge("http", "api/offer create answer failed: %v", err)
 		http.Error(w, fmt.Sprintf("create answer: %v", err), http.StatusInternalServerError)
 		return
 	}
 	logBridge("http", "api/offer waiting for ICE gathering")
-	<-webrtc.GatheringCompletePromise(h.ws.PeerConnection())
-	answer, err = h.ws.LocalDescription()
+	<-webrtc.GatheringCompletePromise(wsSession.PeerConnection())
+	answer, err = wsSession.LocalDescription()
 	if err != nil {
 		logBridge("http", "api/offer local description: %v", err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -228,24 +234,30 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 	destination := req.Destination
 	logBridge("http", "api/call destination=%s from %s", destination, r.RemoteAddr)
 
-	// Create RTP listener FIRST so we know which port to advertise to Linphone
-	rtpListener, err := bridge.NewRTPListener("127.0.0.1:0")
+	// Create Session
+	session, err := NewCallSession(r.Context(), h.sessionConfig)
 	if err != nil {
-		logBridge("http", "api/call NewRTPListener: %v", err)
-		http.Error(w, fmt.Sprintf("rtp listener: %v", err), http.StatusInternalServerError)
+		logBridge("http", "api/call NewCallSession: %v", err)
+		http.Error(w, fmt.Sprintf("new session: %v", err), http.StatusInternalServerError)
 		return
 	}
+	rtpListener := session.RTPListener
 	ourRtpPort := rtpListener.Port()
-	logBridge("http", "api/call created RTP listener on 127.0.0.1:%d", ourRtpPort)
+	logBridge("http", "api/call created session on 127.0.0.1:%d", ourRtpPort)
 
-	outboundMu.Lock()
-	if outboundSession != nil {
-		outboundMu.Unlock()
-		rtpListener.Close()
-		logBridge("http", "api/call rejected: call already active")
-		http.Error(w, "call already active", http.StatusConflict)
-		return
-	}
+	// outboundMu lock removed for multi-tenancy
+	/*
+		outboundMu.Lock()
+		if outboundSession != nil {
+			outboundMu.Unlock()
+			session.WebRTCSession.Close()
+			rtpListener.Close()
+			session.OutboundUDP.Close()
+			logBridge("http", "api/call rejected: call already active")
+			http.Error(w, "call already active", http.StatusConflict)
+			return
+		}
+	*/
 
 	// Create minimal SDP offer to send in INVITE
 	// Tell Linphone to send RTP to our listening port (ourRtpPort)
@@ -270,7 +282,7 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 	answerBytes, compositeID, err := client.Invite(r.Context(), destination, []byte(offerSDP))
 	if err != nil {
 		rtpListener.Close()
-		outboundMu.Unlock()
+		// outboundMu.Unlock()
 		logBridge("http", "api/call Invite: %v", err)
 		http.Error(w, fmt.Sprintf("invite: %v", err), http.StatusInternalServerError)
 		return
@@ -300,7 +312,7 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 	sd := &sdp.SessionDescription{}
 	if err := sd.Unmarshal([]byte(linphoneSDP)); err != nil {
 		rtpListener.Close()
-		outboundMu.Unlock()
+		// outboundMu.Unlock()
 		logBridge("http", "api/call failed to parse SDP: %v", err)
 		http.Error(w, fmt.Sprintf("parse sdp: %v", err), http.StatusInternalServerError)
 		return
@@ -340,7 +352,7 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 		logBridge("codec", "✗ Codec negotiation: SIP only PCMU (PT %d) → TRANSCODING mode (Opus↔PCMU)", pcmuCodec.PayloadType)
 	} else {
 		rtpListener.Close()
-		outboundMu.Unlock()
+		// outboundMu.Unlock()
 		logBridge("http", "api/call Linphone doesn't support Opus or PCMU")
 		http.Error(w, "no Opus or PCMU codec in answer", http.StatusInternalServerError)
 		return
@@ -387,31 +399,14 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 	linphoneAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", linphoneHost, linphoneRtpPort))
 	if err != nil {
 		rtpListener.Close()
-		outboundMu.Unlock()
+		// outboundMu.Unlock()
 		logBridge("http", "api/call resolve linphone: %v", err)
 		http.Error(w, fmt.Sprintf("resolve linphone: %v", err), http.StatusInternalServerError)
 		return
 	}
 
-	// Create a UDP sender socket (bind to any available port for sending)
-	// UDP is connectionless, so we create a listener and send from it
-	senderAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0") // 0 = let OS pick port
-	if err != nil {
-		rtpListener.Close()
-		outboundMu.Unlock()
-		logBridge("http", "api/call resolve sender addr: %v", err)
-		http.Error(w, fmt.Sprintf("sender addr: %v", err), http.StatusInternalServerError)
-		return
-	}
-
-	senderConn, err := net.ListenUDP("udp", senderAddr)
-	if err != nil {
-		rtpListener.Close()
-		outboundMu.Unlock()
-		logBridge("http", "api/call listen udp: %v", err)
-		http.Error(w, fmt.Sprintf("listen udp: %v", err), http.StatusInternalServerError)
-		return
-	}
+	// Use session outbound UDP
+	senderConn := session.OutboundUDP
 
 	logBridge("http", "api/call sending RTP from %s to Linphone %s", senderConn.LocalAddr(), linphoneAddr)
 
@@ -435,16 +430,20 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 			seqNum:     seqNum,
 		}
 
-		// Use existing WebRTC session
-		outboundSession = h.ws
+		// Use dedicated session
+		outboundSession = session.WebRTCSession
 
 		// Store call state for bidirectional hangup tracking
 		callManager.AddState(callID, &callState{
-			SIPCallID:       callID,
-			WebRTCSession:   h.ws,
-			SIPClient:       client,
-			SIPClientCancel: sipClientCancel,
-			MediaPath:       MediaPathOpusPassthrough,
+			SIPCallID:         callID,
+			WebRTCSession:     session.WebRTCSession,
+			RTPListener:       session.RTPListener,
+			TrackWriter:       session.TrackWriter,
+			OutboundUDP:       session.OutboundUDP,
+			outboundRTPWriter: outboundTrackWriter,
+			SIPClient:         client,
+			SIPClientCancel:   sipClientCancel,
+			MediaPath:         MediaPathOpusPassthrough,
 			// Store Dialog Info
 			ToTag:     toTag,
 			RemoteURI: remoteContact,
@@ -453,15 +452,15 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 
 		// Reuse existing trackWriter (already created as Opus in main())
 		// No need to add a new track - just forward SIP RTP to existing track
-		logBridge("codec", "Reusing existing Opus track for passthrough (trackSSRC=%d)", h.trackWriter.GetSSRC())
+		logBridge("codec", "Reusing existing Opus track for passthrough (trackSSRC=%d)", session.TrackWriter.GetSSRC())
 
-		callCtx, cancel := context.WithCancel(context.Background())
+		callCtx, _ := context.WithCancel(context.Background())
 		go func() {
 			seqNum := uint16(rand.Uint32() % 0xffff)
-			trackSSRC := h.trackWriter.GetSSRC()
+			trackSSRC := session.TrackWriter.GetSSRC()
 			logBridge("codec", "sipOpusPassthroughForwarder: trackSSRC=%d seqNum=%d", trackSSRC, seqNum)
 			rtpListener.Serve(callCtx, &sipOpusPassthroughForwarder{
-				trackWriter: h.trackWriter, // Use the existing trackWriter!
+				trackWriter: session.TrackWriter, // Use the existing trackWriter!
 				trackSSRC:   trackSSRC,
 				seqNum:      seqNum,
 				firstPacket: false, // Initialize to false so first packet sets marker bit
@@ -469,12 +468,12 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 			rtpListener.Close()
 		}()
 
-		outboundCancel = cancel
-		outboundMu.Unlock()
+		// outboundCancel = cancel
+		// outboundMu.Unlock()
 
 		logBridge("http", "api/call success (OPUS PASSTHROUGH): destination=%s browser↔Linphone@%s:%d", destination, linphoneHost, linphoneRtpPort)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "callId": callID})
 		return
 	}
 
@@ -486,7 +485,7 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		rtpListener.Close()
 		senderConn.Close()
-		outboundMu.Unlock()
+		// outboundMu.Unlock()
 		logBridge("http", "api/call NewMediaBridge: %v", err)
 		http.Error(w, fmt.Sprintf("media bridge: %v", err), http.StatusInternalServerError)
 		return
@@ -509,7 +508,7 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 		rtpListener.Close()
 		senderConn.Close()
 		mediaBridge.Close()
-		outboundMu.Unlock()
+		// outboundMu.Unlock()
 		logBridge("http", "api/call NewZeroAllocOpusToPCMUTranscoder: %v", err)
 		http.Error(w, fmt.Sprintf("create opus transcoder: %v", err), http.StatusInternalServerError)
 		return
@@ -521,7 +520,7 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 		rtpListener.Close()
 		senderConn.Close()
 		mediaBridge.Close()
-		outboundMu.Unlock()
+		// outboundMu.Unlock()
 		logBridge("http", "api/call NewZeroAllocPCMUToOpusTranscoder: %v", err)
 		http.Error(w, fmt.Sprintf("create pcmu transcoder: %v", err), http.StatusInternalServerError)
 		return
@@ -531,23 +530,25 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 	ssrc := uint32(rand.Uint32() % 0xffffffff)
 	seqNum := uint16(rand.Uint32() % 0xffff)
 	logBridge("codec", "codecForwarder (transcoding): SSRC=%d seqNum=%d", ssrc, seqNum)
-	outboundTrackWriter = &codecForwarder{
-		conn:         senderConn,
+	transcodingForwarder := &codecForwarder{
+		conn:         session.OutboundUDP,
 		linphoneAddr: linphoneAddr,
 		transcoder:   opusToPcmuTranscoder,
 		ssrc:         ssrc,
 		seqNum:       seqNum, // Initialize sequence number
 	}
-	// Use a marker to indicate outbound call is active (we use ws as a non-nil marker)
-	outboundSession = h.ws
 
 	// Store call state for bidirectional hangup tracking
 	callManager.AddState(callID, &callState{
-		SIPCallID:       callID,
-		WebRTCSession:   h.ws,
-		SIPClient:       client,
-		SIPClientCancel: sipClientCancel,
-		MediaPath:       MediaPathPCMUTranscode,
+		SIPCallID:         callID,
+		WebRTCSession:     session.WebRTCSession,
+		RTPListener:       session.RTPListener,
+		TrackWriter:       session.TrackWriter,
+		OutboundUDP:       session.OutboundUDP,
+		outboundRTPWriter: transcodingForwarder,
+		SIPClient:         client,
+		SIPClientCancel:   sipClientCancel,
+		MediaPath:         MediaPathPCMUTranscode,
 		// Store Dialog Info
 		ToTag:     toTag,
 		RemoteURI: remoteContact,
@@ -561,19 +562,19 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 	})
 
 	// Reuse existing Opus trackWriter (transcode PCMU → Opus)
-	logBridge("codec", "Reusing existing Opus track for transcoding mode (trackSSRC=%d)", h.trackWriter.GetSSRC())
+	logBridge("codec", "Reusing existing Opus track for transcoding mode (trackSSRC=%d)", session.TrackWriter.GetSSRC())
 
-	callCtx, cancel := context.WithCancel(context.Background())
+	callCtx, _ := context.WithCancel(context.Background())
 	go func() {
 		seqNum := uint16(rand.Uint32() % 0xffff)
-		trackSSRC := h.trackWriter.GetSSRC()
+		trackSSRC := session.TrackWriter.GetSSRC()
 		logBridge("codec", "sipCodecForwarder (transcoding): trackSSRC=%d seqNum=%d", trackSSRC, seqNum)
 		rtpListener.Serve(callCtx, &sipCodecForwarder{
-			trackWriter: h.trackWriter, // Use the existing Opus trackWriter!
+			trackWriter: session.TrackWriter,
 			transcoder:  pcmuToOpusTranscoder,
 			trackSSRC:   trackSSRC,
-			seqNum:      seqNum, // Initialize sequence number
-			tsCounter:   0,      // Initialize timestamp counter
+			seqNum:      seqNum,
+			tsCounter:   0,
 		})
 		rtpListener.Close()
 		mediaBridge.Close()
@@ -581,13 +582,13 @@ func (h *APIHandlers) apiCall(w http.ResponseWriter, r *http.Request) {
 
 	// Log that listener started
 	logBridge("http", "api/call started RTP listener goroutine on port %d", ourRtpPort)
-	// Store cleanup function (set inside outbound lock)
-	outboundCancel = cancel
-	outboundMu.Unlock()
+
+	// outboundCancel = cancel
+	// outboundMu.Unlock()
 
 	logBridge("http", "api/call success, destination=%s (media bridge: Opus↔PCMU with browser↔Linphone@%s:%d)", destination, linphoneHost, linphoneRtpPort)
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "callId": callID})
 }
 
 func (h *APIHandlers) apiHangup(w http.ResponseWriter, r *http.Request) {
@@ -595,8 +596,47 @@ func (h *APIHandlers) apiHangup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	h.clearOutbound()
-	logBridge("http", "api/hangup from %s", r.RemoteAddr)
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1024))
+	if err == nil {
+		var req struct {
+			CallID string `json:"callId"`
+		}
+		if json.Unmarshal(body, &req) == nil && req.CallID != "" {
+			logBridge("http", "api/hangup callId=%s from %s", req.CallID, r.RemoteAddr)
+
+			// Send SIP BYE if state exists
+			state, exists := callManager.GetState(req.CallID)
+			if exists && state != nil && state.SIPClient != nil {
+				logBridge("sip", "sending BYE for CallID=%s", req.CallID)
+				ctx := context.Background()
+				if state.ToTag != "" {
+					ctx = context.WithValue(ctx, "toTag", state.ToTag)
+				}
+				if state.RemoteURI != "" {
+					ctx = context.WithValue(ctx, "remoteURI", state.RemoteURI)
+				}
+				if state.Extension != "" {
+					ctx = context.WithValue(ctx, "extension", state.Extension)
+				}
+				if state.FromTag != "" {
+					ctx = context.WithValue(ctx, "fromTag", state.FromTag)
+				}
+				state.SIPClient.Bye(ctx, req.CallID)
+			}
+
+			// Clean up all resources
+			callManager.TerminateCall(req.CallID)
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+			return
+		}
+	}
+
+	// Legacy fallback (only if no body/callId provided, though we prefer CallID)
+	// h.clearOutbound() // Disabled
+	logBridge("http", "api/hangup received without valid callId from %s (ignored)", r.RemoteAddr)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 }
@@ -797,8 +837,15 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 				writer := outboundTrackWriter
 				outboundMu.Unlock()
 
+				// If no outbound call, check for ANY active inbound call
+				if writer == nil {
+					if state, _, found := callManager.GetFirstState(); found {
+						writer = state.TrackWriter
+					}
+				}
+
 				if writer != nil {
-					logBridge("dtmf", "outbound writer found, sending DTMF RTP packets...")
+					logBridge("dtmf", "writer found, sending DTMF RTP packets...")
 					// Send 3 DTMF packets (beginning, middle, end) as per RFC 2833
 					for i := 0; i < 3; i++ {
 						// RFC 2833 DTMF payload: [event, E+vol, duration_hi, duration_lo]
@@ -844,7 +891,7 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				} else {
-					logBridge("dtmf", "no active outbound call, ignoring DTMF tone '%s'", req.Tone)
+					logBridge("dtmf", "no active call (outbound or inbound), ignoring DTMF tone '%s'", req.Tone)
 				}
 			}
 		default:

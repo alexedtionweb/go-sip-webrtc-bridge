@@ -31,7 +31,7 @@ func setupLogger() {
 	log.Info().Str("level", zLvl.String()).Msg("Logger initialized")
 }
 
-var debugCats = map[string]bool{"codec": true, "rtp": true, "webrtc": true}
+var debugCats = map[string]bool{"rtp": true, "webrtc": true} // Removed "codec" from debug to see it in info
 
 // logBridge replaces the old helper using zerolog
 func logBridge(category, msg string, args ...interface{}) {

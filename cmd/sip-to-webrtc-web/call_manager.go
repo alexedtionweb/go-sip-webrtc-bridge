@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"sync"
 )
 
@@ -75,10 +76,17 @@ func (cm *CallManager) TerminateCall(id string) {
 	cm.stateMu.Unlock()
 
 	if exists && state != nil {
-		// Do NOT close shared WebRTCSession here!
-		// if state.WebRTCSession != nil {
-		// 	state.WebRTCSession.Close()
-		// }
+		// Close isolated session resources
+		if state.WebRTCSession != nil {
+			state.WebRTCSession.Close()
+		}
+		if state.RTPListener != nil {
+			state.RTPListener.Close()
+		}
+		if state.OutboundUDP != nil {
+			state.OutboundUDP.Close()
+		}
+
 		if state.SIPClient != nil && state.SIPClientCancel != nil {
 			state.SIPClientCancel()
 		}
@@ -92,6 +100,16 @@ func (cm *CallManager) Count() int {
 	return len(cm.activeCalls)
 }
 
+// GetFirstState returns the first available call state (thread-safe)
+func (cm *CallManager) GetFirstState() (*callState, string, bool) {
+	cm.stateMu.RLock()
+	defer cm.stateMu.RUnlock()
+	for id, state := range cm.callStateMap {
+		return state, id, true
+	}
+	return nil, "", false
+}
+
 // GetAllStates returns a copy of all current call states
 func (cm *CallManager) GetAllStates() map[string]*callState {
 	cm.stateMu.RLock()
@@ -99,8 +117,6 @@ func (cm *CallManager) GetAllStates() map[string]*callState {
 
 	// Return a shallow copy of the map to avoid concurrency issues during iteration
 	result := make(map[string]*callState, len(cm.callStateMap))
-	for k, v := range cm.callStateMap {
-		result[k] = v
-	}
+	maps.Copy(result, cm.callStateMap)
 	return result
 }

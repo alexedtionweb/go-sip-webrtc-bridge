@@ -33,8 +33,8 @@ type WebRTCSession interface {
 
 // SIPServer handles incoming SIP requests (INVITE, BYE, ACK). Used for SIP-to-WebRTC.
 type SIPServer interface {
-	// OnInvite is called for each INVITE. Handler returns SDP answer body and optional error.
-	OnInvite(handler func(ctx context.Context, req InviteRequest) (answer []byte, err error))
+	// OnInvite is called for each INVITE. Handler returns SDP answer body, local tag for To header, and optional error.
+	OnInvite(handler func(ctx context.Context, req InviteRequest) (answer []byte, tag string, err error))
 	// OnBye is called when a BYE request is received. Handler should cleanup resources.
 	OnBye(handler func(ctx context.Context, req ByeRequest))
 	// ListenAndServe starts listening on the given network and address. Blocks until context is cancelled.
