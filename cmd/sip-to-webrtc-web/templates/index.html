@@ -1,0 +1,654 @@
+{{/* SPDX-FileCopyrightText: 2026 The Pion community. SPDX-License-Identifier:
+MIT */}}
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SIP-to-WebRTC Test</title>
+    <script src="https://unpkg.com/htmx.org@1.9.10"></script>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        max-width: 640px;
+        margin: 1rem auto;
+        padding: 0 1rem;
+      }
+      textarea {
+        width: 100%;
+        min-height: 80px;
+        box-sizing: border-box;
+        font-family: monospace;
+        font-size: 0.85rem;
+      }
+      button {
+        padding: 0.5rem 1rem;
+        font-size: 1rem;
+        cursor: pointer;
+        margin-top: 0.5rem;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+      .status {
+        margin: 1rem 0;
+        padding: 0.5rem;
+        border-radius: 4px;
+      }
+      .status.ready {
+        background: #d4edda;
+      }
+      .status.connected {
+        background: #cce5ff;
+      }
+      .status.error {
+        background: #f8d7da;
+      }
+      #logs {
+        font-family: monospace;
+        font-size: 0.8rem;
+        white-space: pre-wrap;
+        margin-top: 0.5rem;
+      }
+      audio {
+        width: 100%;
+        margin: 0.5rem 0;
+      }
+      .instructions {
+        background: #f0f0f0;
+        padding: 1rem;
+        border-radius: 4px;
+        margin: 1rem 0;
+        font-size: 0.9rem;
+      }
+      .instructions h3 {
+        margin-top: 0;
+      }
+      .instructions code {
+        background: #e0e0e0;
+        padding: 0.1rem 0.3rem;
+      }
+      .config-section {
+        margin-top: 1.5rem;
+        padding: 1rem;
+        border: 1px solid #ccc;
+        border-radius: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>SIP-to-WebRTC Test</h1>
+    <p>
+      Connect your browser to the bridge, then call from your
+      <strong>softphone</strong>. You’ll hear each other (bidirectional audio).
+    </p>
+
+    {{ if .LocalhostHint }}
+    <p class="instructions" style="margin-top: 0">
+      <strong>Audio tip:</strong> Open this page at
+      <code>http://127.0.0.1:{{ .LocalhostPort }}</code> so WebRTC connects
+      (avoid <code>localhost</code> if you get no sound).
+    </p>
+    {{ end }}
+    <div id="status" class="status">Requesting microphone…</div>
+    <button id="connectBtn" disabled>Connect to bridge</button>
+
+    <div
+      id="incomingCallBox"
+      class="status"
+      style="display: none; margin-top: 0.75rem"
+    >
+      Incoming call from <strong id="incomingFrom"></strong>
+      <div style="margin-top: 0.5rem">
+        <button id="acceptBtn" type="button">Accept</button>
+        <button id="rejectBtn" type="button">Reject</button>
+      </div>
+    </div>
+
+    <p><strong>Remote audio (softphone → you)</strong></p>
+    <audio id="remote-audio" autoplay controls></audio>
+    <p><strong>Your mic</strong> is sent to the softphone when connected.</p>
+
+    <div class="config-section">
+      <h3 style="margin-top: 0">Outbound SIP WebSocket</h3>
+      <p style="margin-bottom: 0.5rem">
+        Tell the bridge which SIP server to use for outbound calls. The Go
+        server will retain the connection so your browser can place calls
+        without embedding credentials.
+      </p>
+      <p style="margin: 0.5rem 0; font-size: 0.9rem; color: #666">
+        <strong>Note:</strong> Use WebSocket transport (ws/wss) to connect to a
+        SIP server or proxy. For local testing without a SIP server, configure
+        your softphone's SIP domain and use its IP/port.
+      </p>
+      <form
+        id="configForm"
+        style="
+          margin-top: 0.5rem;
+          display: flex;
+          flex-direction: column;
+          gap: 0.5rem;
+        "
+      >
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap">
+          <label style="flex: 1">
+            Host
+            <input
+              type="text"
+              name="host"
+              required
+              placeholder="sip.example.com"
+              style="width: 100%; padding: 0.4rem"
+            />
+          </label>
+          <label style="width: 7rem">
+            Port
+            <input
+              type="text"
+              name="port"
+              placeholder="5066"
+              value="5066"
+              style="width: 100%; padding: 0.4rem"
+            />
+          </label>
+          <label style="width: 7rem">
+            Transport
+            <select name="transport" style="width: 100%; padding: 0.4rem">
+              <option value="sip">sip (UDP)</option>
+              <option value="ws">ws</option>
+              <option value="wss">wss</option>
+            </select>
+          </label>
+        </div>
+        <div style="display: flex; gap: 0.5rem; flex-wrap: wrap">
+          <label style="flex: 1">
+            Username/Extension
+            <input
+              type="text"
+              name="user"
+              required
+              placeholder="9192"
+              style="width: 100%; padding: 0.4rem"
+            />
+          </label>
+          <label style="flex: 1">
+            Password
+            <input
+              type="password"
+              name="password"
+              required
+              placeholder="•••••"
+              style="width: 100%; padding: 0.4rem"
+            />
+          </label>
+          <label style="display: flex; gap: 0.25rem; align-items: center">
+            <input type="checkbox" name="insecure" />
+            Skip TLS verify
+          </label>
+        </div>
+        <button type="submit" style="align-self: flex-start">
+          Apply SIP settings
+        </button>
+      </form>
+      <div id="configStatus" class="status" style="margin-top: 0.5rem"></div>
+    </div>
+
+    <div
+      class="outbound-section"
+      style="
+        margin-top: 1.5rem;
+        padding: 1rem;
+        border: 1px solid #ccc;
+        border-radius: 6px;
+      "
+    >
+      <h3 style="margin-top: 0">Place a call (SIP)</h3>
+      <p>
+        Enter a SIP extension or number and click Call. Connect to the bridge
+        first, then place a call to hear the remote party in the player above.
+      </p>
+      <p
+        id="outboundNotice"
+        style="margin: 0.5rem 0 0 0; font-size: 0.9rem; color: #666"
+      >
+        {{ if .OutboundEnabled }}Outbound calls are enabled and ready to use.{{
+        else }}Outbound calls are disabled until you configure the SIP WebSocket
+        above.{{ end }}
+      </p>
+      <div
+        style="
+          display: flex;
+          gap: 0.5rem;
+          align-items: center;
+          flex-wrap: wrap;
+          margin-top: 0.5rem;
+        "
+      >
+        <input
+          type="text"
+          id="destination"
+          placeholder="e.g. 9198"
+          style="padding: 0.5rem; font-size: 1rem; width: 8rem"
+          disabled
+        />
+        <button type="button" id="callBtn" disabled>Call</button>
+        <button type="button" id="hangupBtn" disabled>Hang up</button>
+      </div>
+      <div id="outboundStatus" class="status" style="margin-top: 0.5rem"></div>
+    </div>
+
+    <div style="margin: 1rem 0">
+      <strong>Send DTMF:</strong>
+      <div
+        id="dtmf-keypad"
+        style="display: flex; flex-wrap: wrap; gap: 0.5rem; width: 12rem"
+      >
+        <button type="button" class="dtmf-btn">1</button>
+        <button type="button" class="dtmf-btn">2</button>
+        <button type="button" class="dtmf-btn">3</button>
+        <button type="button" class="dtmf-btn">4</button>
+        <button type="button" class="dtmf-btn">5</button>
+        <button type="button" class="dtmf-btn">6</button>
+        <button type="button" class="dtmf-btn">7</button>
+        <button type="button" class="dtmf-btn">8</button>
+        <button type="button" class="dtmf-btn">9</button>
+        <button type="button" class="dtmf-btn">*</button>
+        <button type="button" class="dtmf-btn">0</button>
+        <button type="button" class="dtmf-btn">#</button>
+      </div>
+    </div>
+    <p><strong>Logs</strong></p>
+    <div id="logs"></div>
+
+    <script>
+      const log = (msg) => {
+        const el = document.getElementById("logs");
+        el.textContent += msg + "\n";
+      };
+
+      const wsUrl =
+        (window.location.protocol === "https:" ? "wss://" : "ws://") +
+        window.location.host +
+        "/ws";
+      const ws = new WebSocket(wsUrl);
+      ws.onopen = () => log("WS connected");
+      ws.onclose = () => log("WS disconnected");
+      ws.onerror = (e) => log("WS error: " + e);
+
+      const incomingCallBox = document.getElementById("incomingCallBox");
+      const incomingFrom = document.getElementById("incomingFrom");
+      const acceptBtn = document.getElementById("acceptBtn");
+      const rejectBtn = document.getElementById("rejectBtn");
+      let pendingCallId = null;
+
+      function showIncoming(call) {
+        pendingCallId = call.id;
+        incomingFrom.textContent = call.from || "Unknown";
+        incomingCallBox.style.display = "block";
+      }
+
+      function hideIncoming() {
+        pendingCallId = null;
+        incomingCallBox.style.display = "none";
+      }
+
+      acceptBtn.addEventListener("click", () => {
+        if (!pendingCallId) return;
+        ws.send(
+          JSON.stringify({
+            type: "accept",
+            data: { id: pendingCallId, action: "accept" },
+          })
+        );
+        hideIncoming();
+      });
+
+      rejectBtn.addEventListener("click", () => {
+        if (!pendingCallId) return;
+        ws.send(
+          JSON.stringify({
+            type: "reject",
+            data: { id: pendingCallId, action: "reject" },
+          })
+        );
+        hideIncoming();
+      });
+
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "incoming-call") {
+          showIncoming(msg.data);
+          log("Incoming call");
+        } else if (msg.type === "dtmf") {
+          const dtmf = msg.data;
+          log(`DTMF from SIP: tone=${dtmf.tone} event=${dtmf.event} duration=${dtmf.duration}`);
+          // Optionally, display on UI
+          document.getElementById("status").textContent = `DTMF: ${dtmf.tone}`;
+        } else if (msg.type === "hangup") {
+          log("Call ended by remote");
+          if (callBtn) callBtn.disabled = false;
+          if (hangupBtn) hangupBtn.disabled = true;
+          document.getElementById("destination").disabled = false;
+          document.getElementById("status").textContent = "Call ended.";
+          document.getElementById("status").className = "status connected";
+          // We don't close PC as it is shared
+        }
+      };
+
+      const pc = new RTCPeerConnection({
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+      });
+
+      // Receive softphone audio
+      pc.addTransceiver("audio", { direction: "recvonly" });
+      pc.oniceconnectionstatechange = () =>
+        log("ICE: " + pc.iceConnectionState);
+      pc.onicecandidate = (event) => {
+        if (event.candidate === null) {
+          document.getElementById("status").textContent =
+            "Offer ready. Click Connect to bridge.";
+          document.getElementById("status").className = "status ready";
+          document.getElementById("connectBtn").disabled = false;
+        }
+      };
+      pc.ontrack = (e) => {
+        document.getElementById("remote-audio").srcObject = e.streams[0];
+        document.getElementById("status").textContent =
+          "Connected. Call from softphone to talk.";
+        document.getElementById("status").className = "status connected";
+        log("Track received (softphone audio)");
+      };
+
+      // Request microphone and add as send track (so softphone hears you)
+      navigator.mediaDevices
+        .getUserMedia({ audio: true })
+        .then((stream) => {
+          stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+          return pc.createOffer();
+        })
+        .then((d) => pc.setLocalDescription(d))
+        .catch((err) => {
+          log("Error: " + err.message);
+          document.getElementById("status").textContent =
+            "Error: " +
+            (err.name === "NotAllowedError"
+              ? "Allow microphone access"
+              : err.message);
+          document.getElementById("status").className = "status error";
+        });
+
+      const apiBase =
+        (window.location.protocol === "https:" ? "https://" : "http://") +
+        "{{ .HTTPHost }}";
+      const callBtn = document.getElementById("callBtn");
+      const hangupBtn = document.getElementById("hangupBtn");
+      const destinationInput = document.getElementById("destination");
+      const outboundStatus = document.getElementById("outboundStatus");
+      const configForm = document.getElementById("configForm");
+      const configStatus = document.getElementById("configStatus");
+      const outboundNotice = document.getElementById("outboundNotice");
+      let outboundEnabled = {{ if .OutboundEnabled }}true{{ else }}false{{ end }};
+
+      function setCallUIEnabled(enabled) {
+        if (callBtn) callBtn.disabled = !enabled;
+        if (destinationInput) destinationInput.disabled = !enabled;
+      }
+
+      function updateOutboundNotice() {
+        if (!outboundNotice) {
+          return;
+        }
+        outboundNotice.textContent = outboundEnabled
+          ? "Outbound calls are enabled and ready to use."
+          : "Outbound calls are disabled until you configure the SIP WebSocket above.";
+        setCallUIEnabled(outboundEnabled);
+      }
+
+      function setConfigStatus(message, statusClass) {
+        if (!configStatus) {
+          return;
+        }
+        configStatus.textContent = message;
+        configStatus.className = "status" + (statusClass ? ` ${statusClass}` : "");
+      }
+
+      function refreshOutboundStatus() {
+        fetch(apiBase + "/api/config")
+          .then((r) => {
+            if (!r.ok) throw new Error("status " + r.status);
+            return r.json();
+          })
+          .then((data) => {
+            outboundEnabled = !!data.outboundEnabled;
+            updateOutboundNotice();
+          })
+          .catch((err) => {
+            log("config status error: " + err);
+          });
+      }
+
+      updateOutboundNotice();
+      refreshOutboundStatus();
+
+      configForm?.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const submitBtn = configForm.querySelector("button[type='submit']");
+        if (submitBtn) {
+          submitBtn.disabled = true;
+        }
+        setConfigStatus("Applying SIP settings…");
+        const formData = new FormData(configForm);
+        const payload = {
+          host: (formData.get("host") || "").toString(),
+          port: (formData.get("port") || "").toString(),
+          transport: (formData.get("transport") || "ws").toString(),
+          user: (formData.get("user") || "").toString(),
+          password: (formData.get("password") || "").toString(),
+          insecure: formData.get("insecure") === "on",
+        };
+        fetch(apiBase + "/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        })
+          .then((r) => {
+            if (!r.ok) return r.text().then((text) => { throw new Error(text); });
+            return r.json();
+          })
+          .then(() => {
+            setConfigStatus("Connecting to SIP WebSocket…");
+            log("SIP config submitted, waiting for connection…");
+            // Poll for the connection to succeed
+            let pollCount = 0;
+            const pollInterval = setInterval(() => {
+              pollCount++;
+              fetch(apiBase + "/api/config")
+                .then((r) => r.json())
+                .then((data) => {
+                  if (data.outboundEnabled) {
+                    clearInterval(pollInterval);
+                    outboundEnabled = true;
+                    updateOutboundNotice();
+                    setConfigStatus("Outbound configured", "ready");
+                    log("Outbound SIP ready");
+                  } else if (pollCount > 30) {
+                    // Stop polling after 30 seconds
+                    clearInterval(pollInterval);
+                    setConfigStatus("Still connecting (check browser logs)…");
+                  }
+                })
+                .catch(() => {
+                  // Ignore errors during polling
+                });
+            }, 1000);
+          })
+          .catch((err) => {
+            setConfigStatus("Config error: " + err.message, "error");
+            log("Outbound config error: " + err);
+          })
+          .finally(() => {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+            }
+          });
+      });
+
+      document.getElementById("connectBtn").addEventListener("click", () => {
+        const btn = document.getElementById("connectBtn");
+        btn.disabled = true;
+        const offerB64 = btoa(JSON.stringify(pc.localDescription));
+        const apiUrl =
+          (window.location.protocol === "https:" ? "https://" : "http://") +
+          "{{ .HTTPHost }}/api/offer";
+        log("POST " + apiUrl);
+        fetch(apiUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sdp: offerB64 }),
+        })
+          .then((r) => {
+            if (!r.ok)
+              return r.text().then((t) => {
+                throw new Error(t);
+              });
+            return r.json();
+          })
+          .then((data) => {
+            const answer = JSON.parse(atob(data.sdp));
+            return pc.setRemoteDescription(new RTCSessionDescription(answer));
+          })
+          .then(() => {
+            log("Remote description set");
+            if (outboundEnabled) {
+              setCallUIEnabled(true);
+            }
+          })
+          .catch((err) => {
+            log("Error: " + err);
+            document.getElementById("status").textContent =
+              "Error: " + err.message;
+            document.getElementById("status").className = "status error";
+            btn.disabled = false;
+          });
+      });
+
+      function setOutboundIdle() {
+        if (callBtn) callBtn.disabled = false;
+        if (hangupBtn) hangupBtn.disabled = true;
+        if (destinationInput) destinationInput.disabled = false;
+        if (outboundStatus) {
+          outboundStatus.textContent = "";
+          outboundStatus.className = "status";
+        }
+      }
+
+      function setOutboundConnected(dest) {
+        if (callBtn) callBtn.disabled = true;
+        if (hangupBtn) hangupBtn.disabled = false;
+        if (destinationInput) destinationInput.disabled = true;
+        if (outboundStatus) {
+          outboundStatus.textContent = "Connected to " + dest;
+          outboundStatus.className = "status connected";
+        }
+      }
+
+      function setOutboundCalling(dest) {
+        if (callBtn) callBtn.disabled = true;
+        if (hangupBtn) hangupBtn.disabled = true;
+        if (destinationInput) destinationInput.disabled = true;
+        if (outboundStatus) {
+          outboundStatus.textContent = "Calling " + dest + "…";
+          outboundStatus.className = "status";
+        }
+      }
+
+      function setOutboundError(msg) {
+        if (callBtn) callBtn.disabled = false;
+        if (hangupBtn) hangupBtn.disabled = true;
+        if (destinationInput) destinationInput.disabled = false;
+        if (outboundStatus) {
+          outboundStatus.textContent = msg;
+          outboundStatus.className = "status error";
+        }
+      }
+
+      if (callBtn && hangupBtn && destinationInput && outboundStatus) {
+        callBtn.addEventListener("click", () => {
+          const dest = (destinationInput.value || "").trim();
+          if (!dest) {
+            setOutboundError("Enter a destination (e.g. 9198).");
+            return;
+          }
+          setOutboundCalling(dest);
+          log("POST /api/call destination=" + dest);
+          fetch(apiBase + "/api/call", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ destination: dest }),
+          })
+            .then((r) => {
+              if (!r.ok)
+                return r.text().then((t) => {
+                  throw new Error(t);
+                });
+              return r.json();
+            })
+            .then(() => {
+              setOutboundConnected(dest);
+              log("Outbound call connected");
+            })
+            .catch((err) => {
+              setOutboundError("Error: " + err.message);
+              log("Outbound call error: " + err);
+            });
+        });
+
+        hangupBtn.addEventListener("click", () => {
+          hangupBtn.disabled = true;
+          if (outboundStatus) {
+            outboundStatus.textContent = "Hanging up…";
+            outboundStatus.className = "status";
+          }
+          log("POST /api/hangup");
+          fetch(apiBase + "/api/hangup", { method: "POST" })
+            .then((r) => {
+              if (!r.ok)
+                return r.text().then((t) => {
+                  throw new Error(t);
+                });
+              return r.json();
+            })
+            .then(() => {
+              setOutboundIdle();
+              log("Outbound call ended");
+            })
+            .catch((err) => {
+              setOutboundError("Error: " + err.message);
+              hangupBtn.disabled = false;
+            });
+        });
+      }
+    </script>
+    <script>
+      // DTMF keypad handlers
+      document.querySelectorAll(".dtmf-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const tone = btn.textContent;
+          log(`Sending DTMF: ${tone}`);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: "dtmf",
+                data: { tone: tone },
+              }),
+            );
+            log(`DTMF sent via WebSocket: ${tone}`);
+          } else {
+            log(`Cannot send DTMF: WebSocket not connected`);
+          }
+        });
+      });
+    </script>
+  </body>
+</html>
